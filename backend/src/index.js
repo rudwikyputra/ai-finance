@@ -5,6 +5,7 @@ import { initDb } from './db.js';
 import chatRoutes from './routes/chat.js';
 import spendingRoutes from './routes/spending.js';
 import reportRoutes from './routes/reports.js';
+import settingsRoutes from './routes/settings.js';
 
 // Initialize database
 initDb();
@@ -29,6 +30,7 @@ app.get('/api/health', (req, res) => {
 app.use('/api/chat', chatRoutes);
 app.use('/api/spending', spendingRoutes);
 app.use('/api/reports', reportRoutes);
+app.use('/api/settings', settingsRoutes);
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 AI Finance API running on http://0.0.0.0:${PORT}`);

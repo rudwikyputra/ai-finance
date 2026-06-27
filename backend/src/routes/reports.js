@@ -31,6 +31,10 @@ router.get('/summary', (req, res) => {
 
   const endDate = today.toISOString().slice(0, 10);
 
+  // Get saldo awal
+  const saldoSetting = db.prepare("SELECT value FROM settings WHERE key = 'saldo_awal'").get();
+  const saldoAwal = saldoSetting ? parseFloat(saldoSetting.value) || 0 : 0;
+
   const transactions = db.prepare(
     'SELECT * FROM transactions WHERE date BETWEEN ? AND ? ORDER BY date DESC'
   ).all(startDate, endDate);
@@ -67,7 +71,8 @@ router.get('/summary', (req, res) => {
     summary: {
       totalExpense,
       totalIncome,
-      balance: totalIncome - totalExpense,
+      saldoAwal: saldoAwal,
+      balance: saldoAwal + totalIncome - totalExpense,
       transactionCount: transactions.length,
     },
     byCategory: categorySummary,

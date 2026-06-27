@@ -24,6 +24,14 @@ router.get('/', (req, res) => {
   res.json({ transactions });
 });
 
+// GET /api/spending/:id — get single transaction
+router.get('/:id', (req, res) => {
+  const db = getDb();
+  const tx = db.prepare('SELECT * FROM transactions WHERE id = ?').get(req.params.id);
+  if (!tx) return res.status(404).json({ error: 'Transaksi tidak ditemukan' });
+  res.json({ transaction: tx });
+});
+
 // POST /api/spending — add transaction
 router.post('/', (req, res) => {
   const db = getDb();
@@ -43,10 +51,36 @@ router.post('/', (req, res) => {
   res.json({ transaction: { id, amount: parseFloat(amount), category, description, type, date: transDate } });
 });
 
+// PUT /api/spending/:id — update transaction
+router.put('/:id', (req, res) => {
+  const db = getDb();
+  const { amount, category, description, type, date } = req.body;
+
+  const existing = db.prepare('SELECT * FROM transactions WHERE id = ?').get(req.params.id);
+  if (!existing) return res.status(404).json({ error: 'Transaksi tidak ditemukan' });
+
+  db.prepare(`
+    UPDATE transactions 
+    SET amount = ?, category = ?, description = ?, type = ?, date = ?
+    WHERE id = ?
+  `).run(
+    amount !== undefined ? parseFloat(amount) : existing.amount,
+    category || existing.category,
+    description !== undefined ? description : existing.description,
+    type || existing.type,
+    date || existing.date,
+    req.params.id
+  );
+
+  const updated = db.prepare('SELECT * FROM transactions WHERE id = ?').get(req.params.id);
+  res.json({ transaction: updated });
+});
+
 // DELETE /api/spending/:id
 router.delete('/:id', (req, res) => {
   const db = getDb();
-  db.prepare('DELETE FROM transactions WHERE id = ?').run(req.params.id);
+  const result = db.prepare('DELETE FROM transactions WHERE id = ?').run(req.params.id);
+  if (result.changes === 0) return res.status(404).json({ error: 'Transaksi tidak ditemukan' });
   res.json({ success: true });
 });
 

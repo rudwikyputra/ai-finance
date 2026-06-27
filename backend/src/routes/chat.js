@@ -28,6 +28,7 @@ router.post('/conversations', (req, res) => {
 router.delete('/conversations/:id', (req, res) => {
   const db = getDb();
   db.prepare('DELETE FROM conversations WHERE id = ?').run(req.params.id);
+  db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(req.params.id);
   res.json({ success: true });
 });
 
@@ -40,7 +41,7 @@ router.get('/conversations/:id/messages', (req, res) => {
   res.json({ messages });
 });
 
-// POST /api/chat/conversations/:id/messages — send message
+// POST /api/chat/conversations/:id/messages — send message (non-streaming)
 router.post('/conversations/:id/messages', async (req, res) => {
   const db = getDb();
   const convId = req.params.id;
@@ -59,139 +60,24 @@ router.post('/conversations/:id/messages', async (req, res) => {
   // Update conversation timestamp & auto-title
   db.prepare('UPDATE conversations SET updated_at = datetime(\'now\', \'localtime\') WHERE id = ?').run(convId);
 
-  // Auto-title: set title from first user message
   const conv = db.prepare('SELECT title FROM conversations WHERE id = ?').get(convId);
   if (conv && conv.title === 'Chat Baru') {
     const newTitle = message.trim().slice(0, 50) + (message.trim().length > 50 ? '...' : '');
     db.prepare('UPDATE conversations SET title = ? WHERE id = ?').run(newTitle, convId);
   }
 
-  // Get conversation history
-  const history = db.prepare(
-    'SELECT role, content FROM messages WHERE conversation_id = ? AND role IN (\'user\', \'assistant\') ORDER BY created_at ASC'
-  ).all(convId);
-
-  // Check for REKAP command
+  // Check for REKAP command in user message
   const rekapMatch = message.match(/\[REKAP:(\w+)\]/i);
-  // Check for CATAT command
-  const catatMatch = message.match(/\[CATAT:(\w+)\|([\d,.]+)\|([^|]+)\|([^|]*)\|?([^\]]*)\]/i);
-
-  if (catatMatch) {
-    // Process transaction via LLM
-    try {
-      const llm = new LLMProvider();
-      const systemMsg = `Kamu adalah asisten keuangan. Konfirmasi pencatatan transaksi berikut:\nJenis: ${catatMatch[1]}\nJumlah: Rp${parseFloat(catatMatch[2]).toLocaleString('id-ID')}\nKategori: ${catatMatch[3]}\nDeskripsi: ${catatMatch[4] || '-'}\nTanggal: ${catatMatch[5] || 'hari ini'}\n\nBuat konfirmasi yang ramah dalam bahasa Indonesia.`;
-      
-      const response = await llm.chat([
-        { role: 'system', content: 'Kamu adalah asisten keuangan yang ramah.' },
-        { role: 'user', content: systemMsg }
-      ]);
-
-      // Save assistant response
-      const replyId = uuidv4();
-      db.prepare(
-        'INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, ?, ?)'
-      ).run(replyId, convId, 'assistant', response);
-
-      res.json({
-        message: { id: replyId, role: 'assistant', content: response },
-        conversation_id: convId,
-      });
-    } catch (err) {
-      console.error('LLM error:', err);
-      res.status(500).json({ error: 'Gagal memproses transaksi' });
-    }
-    return;
-  }
-
   if (rekapMatch) {
-    // Handle REKAP — redirect to reports
-    const period = rekapMatch[1].toLowerCase();
-    const validPeriods = { daily: 'daily', weekly: 'weekly', monthly: 'monthly', mtd: 'mtd' };
-    const resolvedPeriod = validPeriods[period] || 'mtd';
-
-    try {
-      const db2 = getDb();
-      let startDate, endDate;
-      const today = new Date();
-
-      switch (resolvedPeriod) {
-        case 'daily':
-          startDate = today.toISOString().slice(0, 10);
-          endDate = startDate;
-          break;
-        case 'weekly': {
-          const dayOfWeek = today.getDay();
-          const start = new Date(today);
-          start.setDate(today.getDate() - dayOfWeek + (dayOfWeek === 0 ? -6 : 1));
-          startDate = start.toISOString().slice(0, 10);
-          endDate = today.toISOString().slice(0, 10);
-          break;
-        }
-        case 'monthly':
-          startDate = today.toISOString().slice(0, 7) + '-01';
-          endDate = today.toISOString().slice(0, 10);
-          break;
-        case 'mtd':
-          startDate = today.toISOString().slice(0, 7) + '-01';
-          endDate = today.toISOString().slice(0, 10);
-          break;
-      }
-
-      const transactions = db2.prepare(
-        'SELECT * FROM transactions WHERE date BETWEEN ? AND ? ORDER BY date DESC'
-      ).all(startDate, endDate);
-
-      const totalExpense = transactions
-        .filter(t => t.type === 'expense')
-        .reduce((sum, t) => sum + t.amount, 0);
-      const totalIncome = transactions
-        .filter(t => t.type === 'income')
-        .reduce((sum, t) => sum + t.amount, 0);
-
-      // Build rekap text
-      const byCategory = {};
-      transactions.filter(t => t.type === 'expense').forEach(t => {
-        byCategory[t.category] = (byCategory[t.category] || 0) + t.amount;
-      });
-
-      const categoryBreakdown = Object.entries(byCategory)
-        .sort((a, b) => b[1] - a[1])
-        .map(([cat, val]) => `- ${cat}: Rp${val.toLocaleString('id-ID')}`)
-        .join('\n');
-
-      const periodLabels = { daily: 'Hari Ini', weekly: 'Minggu Ini', monthly: 'Bulan Ini', mtd: 'Month-to-Date' };
-
-      const rekapText = `📊 **${periodLabels[resolvedPeriod]} — Rekap Keuangan**
-
-💰 **Pemasukan:** Rp${totalIncome.toLocaleString('id-ID')}
-💸 **Pengeluaran:** Rp${totalExpense.toLocaleString('id-ID')}
-📈 **Saldo Bersih:** Rp${(totalIncome - totalExpense).toLocaleString('id-ID')}
-
-**Rincian Pengeluaran per Kategori:**
-${categoryBreakdown || 'Belum ada transaksi untuk periode ini.'}
-
-${transactions.length > 0 ? `\n_Total ${transactions.length} transaksi_` : ''}`;
-
-      const replyId = uuidv4();
-      db2.prepare(
-        'INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, ?, ?)'
-      ).run(replyId, convId, 'assistant', rekapText);
-
-      res.json({
-        message: { id: replyId, role: 'assistant', content: rekapText },
-        conversation_id: convId,
-      });
-    } catch (err) {
-      console.error('Rekap error:', err);
-      res.status(500).json({ error: 'Gagal membuat rekap' });
-    }
-    return;
+    return handleRekap(db, convId, rekapMatch[1], res);
   }
 
   // Normal LLM chat
   try {
     const llm = new LLMProvider();
+    const history = db.prepare(
+      'SELECT role, content FROM messages WHERE conversation_id = ? AND role IN (\'user\', \'assistant\') ORDER BY created_at ASC'
+    ).all(convId);
 
     const messages = [
       { role: 'system', content: SYSTEM_PROMPT + '\n\nInformasi transaksi terbaru:\n' + getTransactionContext(db) },
@@ -199,6 +85,9 @@ ${transactions.length > 0 ? `\n_Total ${transactions.length} transaksi_` : ''}`;
     ];
 
     const response = await llm.chat(messages);
+
+    // Parse response for CATAT markers and save transactions
+    const savedTransactions = processAndSaveCatat(response, convId);
 
     // Save assistant response
     const replyId = uuidv4();
@@ -209,6 +98,7 @@ ${transactions.length > 0 ? `\n_Total ${transactions.length} transaksi_` : ''}`;
     res.json({
       message: { id: replyId, role: 'assistant', content: response },
       conversation_id: convId,
+      saved_transactions: savedTransactions,
     });
   } catch (err) {
     console.error('LLM error:', err);
@@ -234,7 +124,6 @@ router.post('/conversations/:id/messages/stream', async (req, res) => {
 
   db.prepare('UPDATE conversations SET updated_at = datetime(\'now\', \'localtime\') WHERE id = ?').run(convId);
 
-  // Auto-title
   const conv = db.prepare('SELECT title FROM conversations WHERE id = ?').get(convId);
   if (conv && conv.title === 'Chat Baru') {
     const newTitle = message.trim().slice(0, 50) + (message.trim().length > 50 ? '...' : '');
@@ -266,13 +155,20 @@ router.post('/conversations/:id/messages/stream', async (req, res) => {
       res.write(`data: ${JSON.stringify({ content: chunk })}\n\n`);
     }
 
+    // Parse response for CATAT markers and save transactions
+    const savedTransactions = processAndSaveCatat(fullContent, convId);
+
     // Save full response
     const replyId = uuidv4();
     db.prepare(
       'INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, ?, ?)'
     ).run(replyId, convId, 'assistant', fullContent);
 
-    res.write(`data: ${JSON.stringify({ done: true, messageId: replyId })}\n\n`);
+    res.write(`data: ${JSON.stringify({ 
+      done: true, 
+      messageId: replyId,
+      saved_transactions: savedTransactions,
+    })}\n\n`);
     res.end();
   } catch (err) {
     console.error('LLM stream error:', err);
@@ -280,6 +176,127 @@ router.post('/conversations/:id/messages/stream', async (req, res) => {
     res.end();
   }
 });
+
+// ─── Helper Functions ──────────────────────────────────────────────
+
+/**
+ * Parse text for [CATAT:...] markers and save transactions to database.
+ * Returns array of saved transaction objects.
+ * Supports format: [CATAT:jenis|jumlah|kategori|deskripsi|tanggal]
+ */
+function processAndSaveCatat(text, convId) {
+  const db = getDb();
+  const saved = [];
+  const pattern = /\[CATAT:(\w+)\|([\d,.]+)\|([^|]+)\|([^|]*)\|?([^\]]*)\]/gi;
+  let match;
+
+  while ((match = pattern.exec(text)) !== null) {
+    try {
+      const type = match[1].toLowerCase();
+      const amount = parseFloat(match[2].replace(/[.,]/g, ''));
+      const category = match[3].trim();
+      const description = match[4].trim();
+      const date = match[5].trim() || new Date().toISOString().slice(0, 10);
+
+      if (isNaN(amount) || amount <= 0) continue;
+      if (!['expense', 'income'].includes(type)) continue;
+
+      const id = uuidv4();
+      db.prepare(
+        'INSERT INTO transactions (id, amount, category, description, type, date) VALUES (?, ?, ?, ?, ?, ?)'
+      ).run(id, amount, category, description, type, date);
+
+      saved.push({ id, type, amount, category, description, date });
+      console.log(`[CATAT] Saved: ${type} Rp${amount} (${category})`);
+    } catch (err) {
+      console.error('[CATAT] Error saving transaction:', err);
+    }
+  }
+
+  return saved;
+}
+
+/**
+ * Handle REKAP command: generate financial report
+ */
+function handleRekap(db, convId, periodRaw, res) {
+  const period = periodRaw.toLowerCase();
+  const validPeriods = { daily: 'daily', weekly: 'weekly', monthly: 'monthly', mtd: 'mtd' };
+  const resolvedPeriod = validPeriods[period] || 'mtd';
+
+  try {
+    let startDate, endDate;
+    const today = new Date();
+
+    switch (resolvedPeriod) {
+      case 'daily':
+        startDate = today.toISOString().slice(0, 10);
+        endDate = startDate;
+        break;
+      case 'weekly': {
+        const dayOfWeek = today.getDay();
+        const start = new Date(today);
+        start.setDate(today.getDate() - dayOfWeek + (dayOfWeek === 0 ? -6 : 1));
+        startDate = start.toISOString().slice(0, 10);
+        endDate = today.toISOString().slice(0, 10);
+        break;
+      }
+      case 'monthly':
+      case 'mtd':
+      default:
+        startDate = today.toISOString().slice(0, 7) + '-01';
+        endDate = today.toISOString().slice(0, 10);
+        break;
+    }
+
+    const transactions = db.prepare(
+      'SELECT * FROM transactions WHERE date BETWEEN ? AND ? ORDER BY date DESC'
+    ).all(startDate, endDate);
+
+    const totalExpense = transactions
+      .filter(t => t.type === 'expense')
+      .reduce((sum, t) => sum + t.amount, 0);
+    const totalIncome = transactions
+      .filter(t => t.type === 'income')
+      .reduce((sum, t) => sum + t.amount, 0);
+
+    const byCategory = {};
+    transactions.filter(t => t.type === 'expense').forEach(t => {
+      byCategory[t.category] = (byCategory[t.category] || 0) + t.amount;
+    });
+
+    const categoryBreakdown = Object.entries(byCategory)
+      .sort((a, b) => b[1] - a[1])
+      .map(([cat, val]) => `- ${cat}: Rp${val.toLocaleString('id-ID')}`)
+      .join('\n');
+
+    const periodLabels = { daily: 'Hari Ini', weekly: 'Minggu Ini', monthly: 'Bulan Ini', mtd: 'Month-to-Date' };
+
+    const rekapText = `📊 **${periodLabels[resolvedPeriod]} — Rekap Keuangan**
+
+💰 **Pemasukan:** Rp${totalIncome.toLocaleString('id-ID')}
+💸 **Pengeluaran:** Rp${totalExpense.toLocaleString('id-ID')}
+📈 **Saldo Bersih:** Rp${(totalIncome - totalExpense).toLocaleString('id-ID')}
+
+**Rincian Pengeluaran per Kategori:**
+${categoryBreakdown || 'Belum ada transaksi untuk periode ini.'}
+
+${transactions.length > 0 ? `\n_Total ${transactions.length} transaksi_` : ''}`;
+
+    const replyId = uuidv4();
+    db.prepare(
+      'INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, ?, ?)'
+    ).run(replyId, convId, 'assistant', rekapText);
+
+    res.json({
+      message: { id: replyId, role: 'assistant', content: rekapText },
+      conversation_id: convId,
+    });
+  } catch (err) {
+    console.error('Rekap error:', err);
+    res.status(500).json({ error: 'Gagal membuat rekap' });
+  }
+}
 
 function getTransactionContext(db) {
   const today = new Date().toISOString().slice(0, 10);

@@ -61,7 +61,18 @@ function initSchema() {
       icon TEXT NOT NULL DEFAULT '📦',
       type TEXT NOT NULL DEFAULT 'expense' CHECK(type IN ('expense', 'income'))
     );
+
+    CREATE TABLE IF NOT EXISTS settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
+
+  // Seed default settings
+  db.prepare(
+    'INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)'
+  ).run('saldo_awal', '0');
 
   // Seed default categories
   const defaultCategories = [
